@@ -2,12 +2,13 @@
 
 ## 1. What is Opsentinel?
 
-**Opsentinel** is a security-hardened, multi-provider AI agent designed for **DevOps automation**. It's an intelligent CLI assistant that can execute system commands, manage files, and perform complex tasks with a strong emphasis on **safety** and **control**.
+**Opsentinel** is a security-hardened, multi-provider AI agent designed for **DevOps automation**, built on **LangGraph**. It's an intelligent CLI assistant that can execute system commands, manage files, and perform complex tasks with a strong emphasis on **safety** and **control**.
 
 Unlike a standard chatbot, Opsentinel handles real-world side effects (like writing files or running shell commands) while ensuring:
 -   **Secrets are protected**: Automatically detects and redacts sensitive API keys/passwords before sending them to the AI.
 -   **User is in control**: Dangerous actions (like `rm -rf` or overwriting files) require explicit user approval.
 -   **Flexibility**: Supports multiple LLM providers, including free options like Google Gemini and Groq, as well as local models via Ollama.
+-   **Graph-based execution**: Uses LangGraph `StateGraph` for structured, debuggable agent loops.
 
 ### Core Capabilities
 -   **System Interaction**: Read/write files, list directories, search code (grep), and execute shell commands.
@@ -83,9 +84,9 @@ Opsentinel/
 ├── .gitignore
 │
 ├── core/                    # 🧠 Agent brain
-│   ├── agent.py             # Multi-turn loop (infer→approve→execute)
+│   ├── agent.py             # LangGraph StateGraph (inference→route→execute)
 │   ├── cli.py               # Rich CLI / REPL interface
-│   ├── state.py             # Data classes, enums, config types
+│   ├── state.py             # GraphState TypedDict, enums, config types
 │   ├── context.py           # Message history cleanup pipeline
 │   └── approval.py          # Tool approval FSM (read=auto, write=ask)
 │
@@ -140,10 +141,10 @@ Sets up `sys.path` and calls `core.cli:cli()`. This is what `run_agent.sh` invok
 Sets up the Rich console, loads config, initializes agent/tools/secrets, and runs the interactive REPL loop.
 
 ### `core/agent.py` — The Brain
-Multi-turn agent loop. Each turn: reduce context → call LLM → route response → approve tools → execute tools → loop back.
+LangGraph `StateGraph` with two nodes: `inference` (call the LLM) and `execute_tools` (approve & run tools). Conditional edges route between them: text-only responses end the graph, tool calls route to execution, and execution loops back to inference. Context reduction runs before graph invocation.
 
 ### `core/state.py` — The Vocabulary
-Every data type the agent uses: `AgentState`, `AgentConfig`, `StopReason`, `ProposedToolCall`, etc.
+Every data type the agent uses: `GraphState` (LangGraph TypedDict with `add_messages` reducer), `AgentConfig`, `StopReason`, `ProposedToolCall`, etc.
 
 ### `core/context.py` — The Memory Manager
 Cleans messages before each LLM call: removes orphaned tool results, deduplicates, merges consecutive same-role messages, trims old messages.

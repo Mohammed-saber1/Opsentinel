@@ -1,5 +1,5 @@
 """
-State — All data types that flow through the Opsta agent loop.
+State — All data types that flow through the Opsentinel agent loop.
 
 This is the "vocabulary" of the agent — every other module imports from here.
 Think of it as the type definitions that the entire system agrees on.
@@ -12,7 +12,7 @@ Contents:
     ToolResult          — The output after executing a tool
     TokenUsage          — Tracks how many tokens were used (input + output)
     AgentConfig         — Settings for the agent (model, provider, API key, limits)
-    AgentState          — The mutable state during agent execution (messages, tools, usage)
+    GraphState          — LangGraph TypedDict state (messages + metadata)
     AgentLoopResult     — The final result after the agent loop finishes
 """
 
@@ -20,9 +20,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -182,38 +183,34 @@ class AgentConfig:
 
 
 # ─────────────────────────────────────────────────────────────────
-# Agent State — The live, mutable data during execution
+# LangGraph State — The TypedDict that flows through the graph
 # ─────────────────────────────────────────────────────────────────
 
 
-@dataclass
-class AgentState:
-    """The mutable state that changes as the agent runs.
+class GraphState(TypedDict):
+    """The LangGraph state that flows through every node.
 
-    This is the single source of truth during agent execution.
-    Every step of the agent loop reads and modifies this state.
+    The `messages` field uses LangGraph's `add_messages` reducer,
+    which automatically handles message accumulation and deduplication
+    by message ID.
 
     Fields:
-        messages:           Full conversation history (user + AI + tool results)
+        messages:           Conversation history (managed by add_messages)
         pending_tools:      Tool calls waiting to be approved/executed
         completed_tool_ids: IDs of tools that have been executed
-        config:             Agent settings (immutable during a run)
         turn:               Current turn number
         usage:              Cumulative token usage
         stop_reason:        Set when the loop should end
         error:              Error message if stop_reason is ERROR
-        checkpoint_id:      For session persistence (resume later)
     """
 
-    messages: list[BaseMessage] = field(default_factory=list)
-    pending_tools: list[ProposedToolCall] = field(default_factory=list)
-    completed_tool_ids: set[str] = field(default_factory=set)
-    config: AgentConfig = field(default_factory=AgentConfig)
-    turn: int = 0
-    usage: TokenUsage = field(default_factory=TokenUsage)
-    stop_reason: StopReason | None = None
-    error: str | None = None
-    checkpoint_id: str | None = None
+    messages: Annotated[list, add_messages]
+    pending_tools: list[ProposedToolCall]
+    completed_tool_ids: set[str]
+    turn: int
+    usage: TokenUsage
+    stop_reason: StopReason | None
+    error: str | None
 
 
 # ─────────────────────────────────────────────────────────────────

@@ -1,17 +1,28 @@
 """
-Agent — The multi-turn agent loop (the brain of Opsta).
+Agent — LangGraph-based agent with approval-gated tool execution.
 
 WHY THIS EXISTS:
-    This is the core engine. It orchestrates everything:
-    LLM inference → tool approval → tool execution → loop back.
+    This is the core engine. It orchestrates everything using a
+    LangGraph StateGraph for the inference and tool execution cycle.
 
-HOW IT WORKS (each turn):
-    1. REDUCE CONTEXT  — Clean & trim messages to fit token budget
-    2. INFERENCE        — Send messages + tool definitions to the LLM
-    3. ROUTE            — If LLM returned text only → done; if tools → continue
-    4. APPROVE          — Check each tool against the approval policy
-    5. EXECUTE          — Run approved tools, collect results
-    6. LOOP             — Add results to history, go back to step 1
+ARCHITECTURE:
+    The outer loop handles:
+    - Context reduction (trimming messages to fit token budget)
+    - Turn counting and max-turn enforcement
+
+    The LangGraph StateGraph handles:
+    - LLM inference (calling the provider)
+    - Routing (text-only → done, tool calls → execute)
+    - Tool approval and execution
+    - Looping back for multi-tool turns
+
+    Graph:
+        START → inference → (route)
+        route → END             (text-only or error)
+        route → execute_tools   (tool calls present)
+        execute_tools → (route_after_tools)
+        route_after_tools → inference   (loop back)
+        route_after_tools → END         (cancelled / max turns)
 
 USAGE:
     agent = create_agent(config, tools)
@@ -22,7 +33,7 @@ USAGE:
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import (
     AIMessage,
@@ -31,15 +42,17 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langgraph.graph import END, START, StateGraph
 
 from core.approval import ApprovalStateMachine
 from core.context import reduce_context
 from core.state import (
     AgentConfig,
     AgentLoopResult,
-    AgentState,
+    GraphState,
     ProposedToolCall,
     StopReason,
+    TokenUsage,
     ToolApprovalAction,
 )
 from providers import create_provider
@@ -49,7 +62,7 @@ from tools.base import ToolRegistry
 
 
 class AgentRuntime:
-    """The main agent runtime — runs the full multi-turn loop.
+    """The main agent runtime — wraps a compiled LangGraph.
 
     Components wired together:
     - provider:  LLM API connection (Gemini, OpenAI, etc.)
@@ -77,6 +90,9 @@ class AgentRuntime:
         self.approval = ApprovalStateMachine(config.approval_policy)
         self._approval_callback = approval_callback
 
+        # Build and compile the LangGraph
+        self._graph = self._build_graph()
+
     # ── Main Entry Point ───────────────────────────────────────
 
     async def run(
@@ -93,7 +109,7 @@ class AgentRuntime:
         Returns:
             AgentLoopResult with all messages, usage, and stop reason.
         """
-        # Build initial conversation
+        # Build initial messages
         messages: list[BaseMessage] = list(history or [])
 
         # Add system prompt at the start (if not already there)
@@ -105,77 +121,90 @@ class AgentRuntime:
         # Add the user's message
         messages.append(HumanMessage(content=user_message))
 
-        state = AgentState(messages=messages, config=self.config)
+        # Run context reduction before invoking the graph
+        messages = reduce_context(
+            messages=messages,
+            max_tokens=self.config.context_window,
+            budget_threshold=self.config.budget_threshold,
+        )
+
+        # Initial graph state
+        initial_state: GraphState = {
+            "messages": messages,
+            "pending_tools": [],
+            "completed_tool_ids": set(),
+            "turn": 0,
+            "usage": TokenUsage(),
+            "stop_reason": None,
+            "error": None,
+        }
 
         try:
-            final = await self._loop(state)
+            final_state = await self._graph.ainvoke(initial_state)
             return AgentLoopResult(
-                messages=final.messages,
-                stop_reason=final.stop_reason or StopReason.COMPLETED,
-                total_usage=final.usage,
-                turns_completed=final.turn,
-                error=final.error,
+                messages=final_state["messages"],
+                stop_reason=(
+                    final_state["stop_reason"] or StopReason.COMPLETED
+                ),
+                total_usage=final_state["usage"],
+                turns_completed=final_state["turn"],
+                error=final_state["error"],
             )
         except Exception as e:
             return AgentLoopResult(
-                messages=state.messages,
+                messages=messages,
                 stop_reason=StopReason.ERROR,
-                total_usage=state.usage,
-                turns_completed=state.turn,
+                total_usage=TokenUsage(),
+                turns_completed=0,
                 error=str(e),
             )
 
-    # ── The Agent Loop ─────────────────────────────────────────
+    # ── Graph Construction ─────────────────────────────────────
 
-    async def _loop(self, state: AgentState) -> AgentState:
-        """The multi-turn agent loop.
+    def _build_graph(self) -> Any:
+        """Build the LangGraph StateGraph.
 
-        Each iteration = one turn:
-            reduce_context → inference → route → approve → execute
+        Graph:
+            START → inference
+            inference → END              (no tool calls or error)
+            inference → execute_tools    (has tool calls)
+            execute_tools → END          (cancelled)
+            execute_tools → inference    (loop back for next turn)
         """
-        while state.turn < self.config.max_turns:
-            state.turn += 1
+        graph = StateGraph(GraphState)
 
-            # Step 1: Clean up messages, trim to budget
-            state.messages = reduce_context(
-                messages=state.messages,
-                max_tokens=self.config.context_window,
-                budget_threshold=self.config.budget_threshold,
-            )
+        # Register nodes
+        graph.add_node("inference", self._node_inference)
+        graph.add_node("execute_tools", self._node_execute_tools)
 
-            # Step 2: Call the LLM
-            state = await self._infer(state)
-            if state.stop_reason == StopReason.ERROR:
-                break
+        # Edges
+        graph.add_edge(START, "inference")
+        graph.add_conditional_edges(
+            "inference",
+            self._route_after_inference,
+            {"execute_tools": "execute_tools", END: END},
+        )
+        graph.add_conditional_edges(
+            "execute_tools",
+            self._route_after_tools,
+            {"inference": "inference", END: END},
+        )
 
-            # Step 3: Route — text only means we're done
-            if not state.pending_tools:
-                state.stop_reason = StopReason.COMPLETED
-                break
+        return graph.compile()
 
-            # Step 4+5: Approve & execute each tool
-            state = await self._execute_tools(state)
-            if state.stop_reason == StopReason.CANCELLED:
-                break
+    # ── Graph Nodes ────────────────────────────────────────────
 
-            # Loop back for next turn
-
-        if state.stop_reason is None:
-            state.stop_reason = StopReason.MAX_TURNS
-
-        return state
-
-    # ── Step 2: LLM Inference ──────────────────────────────────
-
-    async def _infer(self, state: AgentState) -> AgentState:
-        """Call the LLM with current messages and available tools.
+    async def _node_inference(self, state: GraphState) -> dict:
+        """Node: Call the LLM with current messages and tools.
 
         Includes:
         - Secret redaction (LLM never sees real credentials)
         - Retry with exponential backoff on failure
         """
         tool_defs = self.tools.get_definitions()
-        safe_messages = self._redact_messages(state.messages)
+        safe_messages = self._redact_messages(state["messages"])
+        usage = state["usage"]
+        turn = state["turn"] + 1
 
         last_error = ""
         for attempt in range(self.config.max_retries):
@@ -187,35 +216,47 @@ class AgentRuntime:
                 )
 
                 # Track token usage
-                state.usage.add(response.usage)
+                usage.add(response.usage)
 
                 # Build AI message
+                new_messages: list[BaseMessage] = []
                 if response.text or response.tool_calls:
                     ai_msg = AIMessage(content=response.text or "")
                     if response.tool_calls:
                         ai_msg.tool_calls = [
-                            {"id": tc.id, "name": tc.name, "args": tc.arguments}
+                            {
+                                "id": tc.id,
+                                "name": tc.name,
+                                "args": tc.arguments,
+                            }
                             for tc in response.tool_calls
                         ]
-                    state.messages.append(ai_msg)
+                    new_messages.append(ai_msg)
 
-                state.pending_tools = response.tool_calls
-                return state
+                return {
+                    "messages": new_messages,
+                    "pending_tools": response.tool_calls,
+                    "usage": usage,
+                    "turn": turn,
+                }
 
             except Exception as e:
                 last_error = str(e)
                 if attempt < self.config.max_retries - 1:
-                    await asyncio.sleep(2**attempt)  # 1s, 2s, 4s...
+                    await asyncio.sleep(2**attempt)
                 continue
 
-        state.stop_reason = StopReason.ERROR
-        state.error = f"LLM failed after {self.config.max_retries} retries: {last_error}"
-        return state
+        return {
+            "stop_reason": StopReason.ERROR,
+            "error": (
+                f"LLM failed after {self.config.max_retries} "
+                f"retries: {last_error}"
+            ),
+            "turn": turn,
+        }
 
-    # ── Step 4+5: Approve & Execute Tools ──────────────────────
-
-    async def _execute_tools(self, state: AgentState) -> AgentState:
-        """Approve and execute each pending tool call.
+    async def _node_execute_tools(self, state: GraphState) -> dict:
+        """Node: Approve and execute each pending tool call.
 
         For each tool:
         1. Check approval policy
@@ -223,7 +264,10 @@ class AgentRuntime:
         3. If APPROVED → execute the tool
         4. If DENIED → send rejection message to LLM
         """
-        for tool_call in state.pending_tools:
+        new_messages: list[BaseMessage] = []
+        completed = set(state["completed_tool_ids"])
+
+        for tool_call in state["pending_tools"]:
             action = self.approval.get_action(tool_call)
 
             # Ask user if needed
@@ -235,29 +279,64 @@ class AgentRuntime:
 
             # Denied → tell the LLM
             if action == ToolApprovalAction.DENY:
-                state.messages.append(
+                new_messages.append(
                     ToolMessage(
                         content=f"Tool '{tool_call.name}' was denied.",
                         tool_call_id=tool_call.id,
                     )
                 )
-                continue
+                return {
+                    "messages": new_messages,
+                    "pending_tools": [],
+                    "completed_tool_ids": completed,
+                    "stop_reason": StopReason.CANCELLED,
+                }
 
             # Approved → run it
             result = await self.tools.execute(tool_call)
             content = self.secrets.restore(result.content)
 
-            state.messages.append(
+            new_messages.append(
                 ToolMessage(content=content, tool_call_id=tool_call.id)
             )
-            state.completed_tool_ids.add(tool_call.id)
+            completed.add(tool_call.id)
 
-        state.pending_tools = []
-        return state
+        return {
+            "messages": new_messages,
+            "pending_tools": [],
+            "completed_tool_ids": completed,
+        }
+
+    # ── Routing Functions ──────────────────────────────────────
+
+    def _route_after_inference(
+        self, state: GraphState
+    ) -> Literal["execute_tools"] | str:
+        """Route after inference: tools → execute_tools, text → END."""
+        if state.get("stop_reason") == StopReason.ERROR:
+            return END
+        if state["pending_tools"]:
+            return "execute_tools"
+        return END
+
+    def _route_after_tools(
+        self, state: GraphState
+    ) -> Literal["inference"] | str:
+        """Route after tool execution: cancelled → END, else loop."""
+        if state.get("stop_reason") in (
+            StopReason.CANCELLED,
+            StopReason.ERROR,
+        ):
+            return END
+        if state["turn"] >= self.config.max_turns:
+            return END
+        return "inference"
 
     # ── Helpers ─────────────────────────────────────────────────
 
-    def _redact_messages(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+    def _redact_messages(
+        self, messages: list[BaseMessage]
+    ) -> list[BaseMessage]:
         """Replace real secrets with {{PLACEHOLDER}} tokens."""
         redacted: list[BaseMessage] = []
         for msg in messages:
@@ -275,7 +354,9 @@ class AgentRuntime:
             elif isinstance(msg, ToolMessage):
                 redacted.append(
                     ToolMessage(
-                        content=safe if isinstance(safe, str) else msg.content,
+                        content=(
+                            safe if isinstance(safe, str) else msg.content
+                        ),
                         tool_call_id=msg.tool_call_id,
                     )
                 )
